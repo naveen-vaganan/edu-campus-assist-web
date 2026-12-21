@@ -1,0 +1,112 @@
+# CampusAssist Web — Azure Pipelines CI/CD
+# Flow: typecheck + build -> build & push Docker image to GCP Artifact Registry
+#       -> deploy to GCP Cloud Run (campus-assist-web) -> prune old images (keep latest 2).
+#
+# Pipeline variables (set in the Azure DevOps pipeline or a variable group):
+#   GCP_PROJECT_ID       GCP project id
+#   GCP_REGION           e.g. asia-south1
+#   GCP_AR_REPOSITORY    Artifact Registry Docker repository name, e.g. campus-assist
+#   API_BASE_URL         Cloud Run URL of campus-assist-api (runtime env var on the web service)
+#   GCP_SA_KEY           (secret) service-account JSON key with Artifact Registry Writer + Cloud Run Admin
+#                        + Service Account User roles. Alternatively use Workload Identity Federation.
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  nodeVersion: "20.x"
+  serviceName: "campus-assist-web"
+  imageName: "campus-assist-web"
+  keepImages: 2
+
+stages:
+  # ------------------------------------------------------------------
+  - stage: Build
+    displayName: Typecheck & build
+    jobs:
+      - job: BuildWeb
+        displayName: npm ci, tsc, next build
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - task: NodeTool@0
+            displayName: Use Node.js $(nodeVersion)
+            inputs:
+              versionSpec: $(nodeVersion)
+          - script: npm ci
+            displayName: Install dependencies
+          - script: npx tsc --noEmit
+            displayName: Typecheck
+          - script: npm run lint
+            displayName: Lint
+          - script: npm run build
+            displayName: Next.js production build
+
+  # ------------------------------------------------------------------
+  - stage: Deploy
+    displayName: Build image, push & deploy
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - job: DeployWeb
+        displayName: Docker -> Artifact Registry -> Cloud Run
+        pool:
+          vmImage: ubuntu-latest
+        steps:
+          - script: |
+              set -euo pipefail
+              echo "$GCP_SA_KEY" > "$(Agent.TempDirectory)/gcp-sa-key.json"
+              gcloud auth activate-service-account --key-file="$(Agent.TempDirectory)/gcp-sa-key.json"
+              gcloud config set project "$(GCP_PROJECT_ID)"
+              gcloud auth configure-docker "$(GCP_REGION)-docker.pkg.dev" --quiet
+            displayName: Authenticate to GCP
+            env:
+              GCP_SA_KEY: $(GCP_SA_KEY)
+
+          - script: |
+              set -euo pipefail
+              IMAGE="$(GCP_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(GCP_AR_REPOSITORY)/$(imageName)"
+              docker build -t "$IMAGE:$(Build.BuildId)" -t "$IMAGE:latest" .
+              docker push "$IMAGE:$(Build.BuildId)"
+              docker push "$IMAGE:latest"
+            displayName: Build & push Docker image
+
+          - script: |
+              set -euo pipefail
+              IMAGE="$(GCP_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(GCP_AR_REPOSITORY)/$(imageName):$(Build.BuildId)"
+              gcloud run deploy "$(serviceName)" \
+                --image "$IMAGE" \
+                --region "$(GCP_REGION)" \
+                --platform managed \
+                --allow-unauthenticated \
+                --port 8080 \
+                --memory 512Mi \
+                --cpu 1 \
+                --min-instances 0 \
+                --max-instances 2 \
+                --set-env-vars "API_BASE_URL=$(API_BASE_URL)"
+            displayName: Deploy to Cloud Run ($(serviceName))
+
+          - script: |
+              set -euo pipefail
+              IMAGE="$(GCP_REGION)-docker.pkg.dev/$(GCP_PROJECT_ID)/$(GCP_AR_REPOSITORY)/$(imageName)"
+              KEEP=$(keepImages)
+              # Newest first. Keep the newest $KEEP image versions; delete the rest (including their tags).
+              mapfile -t DIGESTS < <(gcloud artifacts docker images list "$IMAGE" \
+                --sort-by=~UPDATE_TIME --format="value(version)")
+              echo "Found ${#DIGESTS[@]} image version(s); keeping newest $KEEP."
+              if [ "${#DIGESTS[@]}" -gt "$KEEP" ]; then
+                for digest in "${DIGESTS[@]:$KEEP}"; do
+                  echo "Deleting $IMAGE@$digest"
+                  gcloud artifacts docker images delete "$IMAGE@$digest" --delete-tags --quiet
+                done
+              fi
+              echo "Cleanup complete."
+            displayName: Clean up old Artifact Registry images (keep latest $(keepImages))
